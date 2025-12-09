@@ -1,0 +1,325 @@
+from fastapi import APIRouter, UploadFile, File, Depends, Form, HTTPException, FastAPI, Query
+from sqlalchemy.orm import Session
+import shutil
+import os
+import logging
+import base64
+import cv2
+import numpy as np
+import json
+from enum import Enum
+from typing import List, Optional
+from fastapi.middleware.cors import CORSMiddleware
+from datetime import datetime
+from fastapi.responses import FileResponse
+import tensorflow as tf
+
+from database import get_db
+from models import Diagnosis
+from crud import create_diagnosis  # Import create_diagnosis from the appropriate module
+from schemas import DiagnosisCreate, DiagnosisResponse
+from config import INPUT_FOLDER, OUTPUT_FOLDER
+
+# Configure logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# Initialize FastAPI app
+app = FastAPI()
+
+# Enable CORS
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+router = APIRouter(prefix="/diagnosis", tags=["Diagnosis"])
+
+# Ensure required directories exist
+os.makedirs(INPUT_FOLDER, exist_ok=True)
+os.makedirs(OUTPUT_FOLDER, exist_ok=True)
+
+# Load U-Net model
+try:
+    model = tf.keras.models.load_model(
+        "/content/unet_multiclass_clot_edema_segmentation_1000_Main.h5",
+        custom_objects={"dice_coefficient": lambda y_true, y_pred: 1}
+    )
+except Exception as e:
+    logger.error(f"Failed to load U-Net model: {e}")
+    raise Exception("U-Net model loading failed")
+
+class ScanType(str, Enum):
+    MRI = "MRI"
+    CT_Scan = "CT Scan"
+    PET_Scan = "PET Scan"
+    X_Ray = "X-Ray"
+    Ultrasound = "Ultrasound"
+    Mammogram = "Mammogram"
+
+class BloodClot(str, Enum):
+    Ischemic_Stroke = "Ischemic Stroke"
+    Hemorrhagic_Stroke = "Hemorrhagic Stroke"
+    Cerebral_Venous_Sinus_Thrombosis = "Cerebral Venous Sinus Thrombosis"
+
+def encode_image(image_path):
+    """Encodes an image file into a Base64 string if it exists."""
+    if not isinstance(image_path, str):
+        logger.warning(f"Invalid path type: {type(image_path)} - {image_path}")
+        return None
+    image_path = image_path.strip()
+    if os.path.exists(image_path):
+        with open(image_path, "rb") as img_file:
+            return base64.b64encode(img_file.read()).decode("utf-8")
+    return None
+
+def preprocess_image(image_path, img_size=(256, 256)):
+    """Preprocess image for U-Net model."""
+    img = cv2.imread(image_path, cv2.IMREAD_GRAYSCALE)
+    original_img = cv2.imread(image_path)
+    if img is None or original_img is None:
+        raise HTTPException(status_code=400, detail="Invalid image file")
+    original_shape = (original_img.shape[1], original_img.shape[0])
+    img_resized = cv2.resize(img, img_size) / 255.0
+    img_resized = np.expand_dims(img_resized, axis=-1)
+    return img_resized, original_img, original_shape
+
+@router.get("/scan-types", response_model=List[str])
+def get_scan_types(scan_type: Optional[ScanType] = Query(None)):
+    scan_types = [scan.value for scan in ScanType]
+    return [scan_type.value] if scan_type and scan_type.value in scan_types else scan_types
+
+@router.get("/blood-clot-types", response_model=dict)
+def get_blood_clot_types(clot_type: Optional[BloodClot] = Query(None)):
+    dropdown_options = [clot.value for clot in BloodClot]
+    return {"selected_clot": clot_type.value if clot_type else None, "dropdown": dropdown_options}
+
+@router.get("/image/{filename}")
+async def get_image(filename: str):
+    image_path = os.path.join(INPUT_FOLDER, filename)
+    if os.path.exists(image_path):
+        return FileResponse(image_path)
+    raise HTTPException(status_code=404, detail="Image not found")
+
+@router.post("/register", response_model=DiagnosisResponse)
+async def register_patient(
+    patient_name: str = Form(...),
+    usecase: str = Form(...),
+    type_of_scan: ScanType = Form(...),
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    try:
+        logger.info(f"Received Data: Patient Name={patient_name}, Use Case={usecase}, Scan Type={type_of_scan}")
+
+        timestamp = datetime.utcnow().strftime('%Y%m%d%H%M%S')
+        unique_filename = f"{timestamp}_{file.filename}"
+        input_image_path = os.path.join(INPUT_FOLDER, unique_filename)
+
+        with open(input_image_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+
+        # Image physical parameters
+        pixel_spacing_mm = 0.5
+        slice_thickness_mm = 5.0
+        pixel_area_mm2 = pixel_spacing_mm ** 2
+        voxel_volume_mm3 = pixel_area_mm2 * slice_thickness_mm
+
+        # Preprocess image
+        img, original_img, original_shape = preprocess_image(input_image_path)
+        input_img = np.expand_dims(img, axis=0)
+
+        # Predict mask
+        predicted_mask = model.predict(input_img)[0]
+        predicted_classes = np.argmax(predicted_mask, axis=-1)
+        predicted_classes_resized = cv2.resize(predicted_classes.astype(np.uint8), original_shape, interpolation=cv2.INTER_NEAREST)
+
+        # Generate overlays
+        clot_overlay = original_img.copy()
+        red_mask = np.zeros_like(original_img)
+        red_mask[:, :, 2] = 255
+        clot_overlay[predicted_classes_resized == 1] = cv2.addWeighted(
+            clot_overlay, 0.7, red_mask, 0.3, 0
+        )[predicted_classes_resized == 1]
+
+        edema_overlay = original_img.copy()
+        yellow_mask = np.zeros_like(original_img)
+        yellow_mask[:, :, 1] = 255
+        yellow_mask[:, :, 2] = 255
+        edema_overlay[predicted_classes_resized == 2] = cv2.addWeighted(
+            edema_overlay, 0.7, yellow_mask, 0.3, 0
+        )[predicted_classes_resized == 2]
+
+        combined_overlay = original_img.copy()
+        combined_overlay[predicted_classes_resized == 1] = cv2.addWeighted(
+            combined_overlay, 0.7, red_mask, 0.3, 0
+        )[predicted_classes_resized == 1]
+        combined_overlay[predicted_classes_resized == 2] = cv2.addWeighted(
+            combined_overlay, 0.7, yellow_mask, 0.3, 0
+        )[predicted_classes_resized == 2]
+
+        # Save output images
+        output_filenames = []
+        output_images_data = []
+        for idx, (img, name) in enumerate([
+            (clot_overlay, f"clot_{unique_filename}"),
+            (edema_overlay, f"edema_{unique_filename}"),
+            (combined_overlay, f"combined_{unique_filename}")
+        ]):
+            output_path = os.path.join(OUTPUT_FOLDER, name)
+            cv2.imwrite(output_path, img)
+            output_filenames.append(output_path)
+            output_images_data.append({
+                "image": encode_image(output_path),
+                "filename": name,
+                "description": f"{'Clot' if idx == 0 else 'Edema' if idx == 1 else 'Combined'} Segmentation",
+                "confidence": 95.0  # Placeholder confidence
+            })
+
+        # Volume and location calculations
+        brain_pixels = original_shape[0] * original_shape[1]
+        clot_pixels = np.sum(predicted_classes_resized == 1)
+        edema_pixels = np.sum(predicted_classes_resized == 2)
+        normal_brain_pixels = brain_pixels - (clot_pixels + edema_pixels)
+
+        total_brain_area_mm2 = brain_pixels * pixel_area_mm2
+        clot_area_mm2 = clot_pixels * pixel_area_mm2
+        edema_area_mm2 = edema_pixels * pixel_area_mm2
+        normal_brain_area_mm2 = normal_brain_pixels * pixel_area_mm2
+
+        brain_volume_mm3 = total_brain_area_mm2 * slice_thickness_mm
+        clot_volume_mm3 = clot_area_mm2 * slice_thickness_mm
+        edema_volume_mm3 = edema_area_mm2 * slice_thickness_mm
+        normal_brain_volume_mm3 = normal_brain_area_mm2 * slice_thickness_mm
+
+        clot_volume_percentage = (clot_volume_mm3 / brain_volume_mm3) * 100
+        edema_volume_percentage = (edema_volume_mm3 / brain_volume_mm3) * 100
+        normal_brain_percentage = (normal_brain_volume_mm3 / brain_volume_mm3) * 100
+
+        h, w = predicted_classes_resized.shape
+        center_x = w // 2
+        ys_clot, xs_clot = np.where(predicted_classes_resized == 1)
+        left_clot = np.sum(xs_clot < center_x)
+        right_clot = np.sum(xs_clot >= center_x)
+        top_clot = np.sum(ys_clot < h // 3)
+        middle_clot = np.sum((ys_clot >= h // 3) & (ys_clot < 2 * h // 3))
+        bottom_clot = np.sum(ys_clot >= 2 * h // 3)
+
+        clot_horizontal_position = (
+            "Left Hemisphere" if left_clot > right_clot else
+            "Right Hemisphere" if right_clot > left_clot else
+            "Center / Cannot Determine"
+        )
+        clot_vertical_position = (
+            "Upper Region" if top_clot > middle_clot and top_clot > bottom_clot else
+            "Lower Region" if bottom_clot > middle_clot else
+            "Middle Region"
+        )
+        clot_position = f"{clot_vertical_position}, {clot_horizontal_position}"
+
+        ys_edema, xs_edema = np.where(predicted_classes_resized == 2)
+        left_edema = np.sum(xs_edema < center_x)
+        right_edema = np.sum(xs_edema >= center_x)
+        top_edema = np.sum(ys_edema < h // 3)
+        middle_edema = np.sum((ys_edema >= h // 3) & (ys_edema < 2 * h // 3))
+        bottom_edema = np.sum(ys_edema >= 2 * h // 3)
+
+        edema_horizontal_position = (
+            "Left Hemisphere" if left_edema > right_edema else
+            "Right Hemisphere" if right_edema > left_edema else
+            "Center / Cannot Determine"
+        )
+        edema_vertical_position = (
+            "Upper Region" if top_edema > middle_edema and top_edema > bottom_edema else
+            "Lower Region" if bottom_edema > middle_edema else
+            "Middle Region"
+        )
+        edema_position = f"{edema_vertical_position}, {edema_horizontal_position}"
+
+        # Save to Database
+        diagnosis_data = DiagnosisCreate(
+            patient_name=patient_name,
+            usecase=usecase,
+            type_of_scan=type_of_scan.value,
+        )
+        diagnosis = create_diagnosis(db, diagnosis_data, input_image_path, output_filenames)
+
+        logger.info(f"Stored in DB: ID={diagnosis.id}, Registered On={diagnosis.timestamp}")
+
+        return DiagnosisResponse(
+            prediction_id=diagnosis.id,
+            clot_prediction="Yes" if clot_pixels > 0 else "No",
+            input_image=encode_image(input_image_path),
+            output_images=output_images_data,
+            status="Processed",
+            patient_name=diagnosis.patient_name,
+            type_of_scan=diagnosis.type_of_scan,
+            usecase=diagnosis.usecase,
+            timestamp=diagnosis.timestamp.strftime("%Y-%m-%d %H:%M:%S") if diagnosis.timestamp else "N/A",
+            metrics={
+                "total_brain_area_mm2": round(total_brain_area_mm2, 2),
+                "clot_area_mm2": round(clot_area_mm2, 2),
+                "edema_area_mm2": round(edema_area_mm2, 2),
+                "normal_brain_area_mm2": round(normal_brain_area_mm2, 2),
+                "brain_volume_mm3": round(brain_volume_mm3, 2),
+                "clot_volume_mm3": round(clot_volume_mm3, 2),
+                "edema_volume_mm3": round(edema_volume_mm3, 2),
+                "normal_brain_volume_mm3": round(normal_brain_volume_mm3, 2),
+                "clot_volume_percentage": round(clot_volume_percentage, 2),
+                "edema_volume_percentage": round(edema_volume_percentage, 2),
+                "normal_brain_percentage": round(normal_brain_percentage, 2),
+                "clot_position": clot_position,
+                "edema_position": edema_position
+            }
+        )
+    except Exception as e:
+        logger.error(f"Error: {e}")
+        raise HTTPException(status_code=500, detail=f"Error processing request: {str(e)}")
+
+@router.get("/history", response_model=list[DiagnosisResponse])
+def get_diagnosis_history(db: Session = Depends(get_db)):
+    try:
+        diagnoses = db.query(Diagnosis).order_by(Diagnosis.timestamp.desc()).all()
+        if not diagnoses:
+            raise HTTPException(status_code=404, detail="No diagnosis history found")
+
+        history = []
+        for diagnosis in diagnoses:
+            input_image_path = diagnosis.input_image
+            base64_input_image = encode_image(input_image_path)
+
+            output_image_paths = diagnosis.output_image
+            if not isinstance(output_image_paths, list):
+                output_image_paths = [output_image_paths]
+
+            base64_output_images = []
+            for idx, output_image_path in enumerate(output_image_paths):
+                encoded_image = encode_image(output_image_path)
+                if encoded_image:
+                    base64_output_images.append({
+                        "image": encoded_image,
+                        "filename": os.path.basename(output_image_path),
+                        "description": f"{'Clot' if idx == 0 else 'Edema' if idx == 1 else 'Combined'} Segmentation",
+                        "confidence": 95.0
+                    })
+
+            history.append(DiagnosisResponse(
+                prediction_id=diagnosis.id,
+                clot_prediction="Yes",  # Placeholder, update based on actual data if available
+                input_image=base64_input_image if base64_input_image else "",
+                output_images=base64_output_images,
+                status=diagnosis.status if diagnosis.status else "Processed",
+                patient_name=diagnosis.patient_name,
+                type_of_scan=diagnosis.type_of_scan,
+                usecase=diagnosis.usecase,
+                timestamp=diagnosis.timestamp.strftime("%Y-%m-%d %H:%M:%S") if diagnosis.timestamp else "N/A",
+                metrics={}  # Add metrics if stored in DB
+            ))
+
+        return history
+    except Exception as e:
+        logger.error(f"Error retrieving diagnosis history: {e}")
+        raise HTTPException(status_code=500, detail="Internal Server Error")
